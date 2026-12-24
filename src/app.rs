@@ -1,11 +1,16 @@
+use crate::cache::{
+    format_relative_age, load_last_opened, load_meta, load_tree, save_last_opened, save_tree,
+    CacheMeta,
+};
 use crate::disks::{list_disks, DiskInfo};
 use crate::format::{color_for_item, format_bytes, format_count, format_duration};
-use crate::scanner::{scan_directory, ScanProgress, ScanTree};
+use crate::scanner::{scan_directory, scan_directory_with_cache, ScanProgress, ScanTree};
 use crate::treemap::{layout_treemap, TreemapItem};
 use egui::{
     Align, Align2, Color32, FontId, Layout, RichText, Rounding, ScrollArea, Sense, Stroke, Ui,
     Vec2,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -35,10 +40,17 @@ struct ActiveScan {
     receiver: Receiver<ScanTree>,
 }
 
+struct PendingCacheLoad {
+    target: PathBuf,
+    receiver: Receiver<Option<ScanTree>>,
+}
+
 pub struct DiskScannerApp {
     disks: Vec<DiskInfo>,
+    cache_metas: HashMap<PathBuf, CacheMeta>,
     active_scan: Option<ActiveScan>,
-    tree: Option<ScanTree>,
+    pending_cache: Option<PendingCacheLoad>,
+    tree: Option<Arc<ScanTree>>,
     current_dir_id: u32,
     active_tab: ActiveTab,
     sort_col: SortColumn,
@@ -58,9 +70,12 @@ pub struct DiskScannerApp {
 impl DiskScannerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        Self {
-            disks: list_disks(),
+        let disks = list_disks();
+        let mut app = Self {
+            disks,
+            cache_metas: HashMap::new(),
             active_scan: None,
+            pending_cache: None,
             tree: None,
             current_dir_id: 0,
             active_tab: ActiveTab::Explorer,
@@ -76,6 +91,146 @@ impl DiskScannerApp {
             global_search_elapsed_ms: 0.0,
             dark_mode: true,
             status_toast: None,
+        };
+        app.refresh_cache_metas();
+
+        // Auto-restore the last opened cached disk on startup for instant launch
+        if let Some(last_path) = load_last_opened() {
+            if load_meta(&last_path).is_some() {
+                app.load_cached_tree(last_path);
+            }
+        }
+        app
+    }
+
+    fn refresh_cache_metas(&mut self) {
+        self.cache_metas.clear();
+        for disk in &self.disks {
+            if let Some(meta) = load_meta(&disk.mount_point) {
+                self.cache_metas.insert(disk.mount_point.clone(), meta);
+            }
+        }
+    }
+
+    fn load_cached_tree(&mut self, path: PathBuf) {
+        if let Some(scan) = &self.active_scan {
+            scan.progress.request_cancel();
+            self.active_scan = None;
+        }
+        let target_worker = path.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let loaded = load_tree(&target_worker);
+            let _ = tx.send(loaded);
+        });
+        self.pending_cache = Some(PendingCacheLoad {
+            target: path,
+            receiver: rx,
+        });
+        self.status_toast = Some("正在加载本地缓存...".to_string());
+    }
+
+    fn start_scan(&mut self, path: PathBuf, incremental: bool) {
+        if let Some(scan) = &self.active_scan {
+            scan.progress.request_cancel();
+        }
+        self.pending_cache = None;
+
+        // Reuse in-memory tree if it matches `path`, otherwise load cached tree on worker thread
+        let in_mem_prev = if incremental {
+            self.tree
+                .as_ref()
+                .filter(|t| t.root_path == path)
+                .cloned()
+        } else {
+            None
+        };
+
+        let progress = ScanProgress::new(incremental);
+        let progress_worker = Arc::clone(&progress);
+        let target_worker = path.clone();
+        let (tx, rx) = mpsc::channel();
+
+        thread::spawn(move || {
+            let result = if incremental {
+                let prev = in_mem_prev.or_else(|| load_tree(&target_worker).map(Arc::new));
+                scan_directory_with_cache(target_worker, prev, progress_worker)
+            } else {
+                scan_directory(target_worker, progress_worker)
+            };
+            // Save snapshot to disk cache asynchronously if not cancelled
+            if !result.cancelled {
+                let _ = save_tree(&result);
+            }
+            let _ = tx.send(result);
+        });
+
+        self.active_scan = Some(ActiveScan {
+            target: path,
+            progress,
+            receiver: rx,
+        });
+        self.status_toast = None;
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = &self.pending_cache {
+            if let Ok(loaded_opt) = pending.receiver.try_recv() {
+                let target = pending.target.clone();
+                self.pending_cache = None;
+                if let Some(tree) = loaded_opt {
+                    save_last_opened(&tree.root_path);
+                    self.current_dir_id = tree.root_id;
+                    self.tree = Some(Arc::new(tree));
+                    self.search_query.clear();
+                    self.global_search_results.clear();
+                    self.global_search_total = 0;
+                    self.status_toast = Some(format!("已秒开缓存: {}", target.display()));
+                } else {
+                    self.status_toast = Some("缓存不可用，正在重新扫描...".to_string());
+                    self.start_scan(target, false);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        if let Some(scan) = &self.active_scan {
+            if let Ok(result) = scan.receiver.try_recv() {
+                let was_inc = scan.progress.is_incremental;
+                let reused = result.reused_dirs;
+                let rescanned = result.rescanned_dirs;
+                self.current_dir_id = result.root_id;
+                self.tree = Some(Arc::new(result));
+                self.active_scan = None;
+                self.search_query.clear();
+                self.global_search_results.clear();
+                self.global_search_total = 0;
+                self.refresh_cache_metas();
+                if was_inc && reused > 0 {
+                    self.status_toast = Some(format!(
+                        "增量更新完成：复用 {} 个未变目录，重扫 {} 个目录",
+                        format_count(reused),
+                        format_count(rescanned)
+                    ));
+                } else {
+                    self.status_toast = Some("扫描完成，已自动保存到本地缓存".to_string());
+                }
+                if !self.global_search_query.trim().is_empty() || self.global_min_size_mb > 0 {
+                    self.run_global_search();
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+    }
+
+    fn toggle_sort(&mut self, col: SortColumn) {
+        if self.sort_col == col {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_col = col;
+            self.sort_desc = matches!(col, SortColumn::Size | SortColumn::Files);
         }
     }
 
@@ -99,58 +254,6 @@ impl DiskScannerApp {
         self.global_search_elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
 
-    fn start_scan(&mut self, path: PathBuf) {
-        // Cancel any running scan first
-        if let Some(scan) = &self.active_scan {
-            scan.progress.request_cancel();
-        }
-
-        let progress = ScanProgress::new();
-        let progress_worker = Arc::clone(&progress);
-        let target_worker = path.clone();
-        let (tx, rx) = mpsc::channel();
-
-        thread::spawn(move || {
-            let result = scan_directory(target_worker, progress_worker);
-            let _ = tx.send(result);
-        });
-
-        self.active_scan = Some(ActiveScan {
-            target: path,
-            progress,
-            receiver: rx,
-        });
-        self.status_toast = None;
-    }
-
-    fn poll_scan(&mut self, ctx: &egui::Context) {
-        if let Some(scan) = &self.active_scan {
-            if let Ok(result) = scan.receiver.try_recv() {
-                self.current_dir_id = result.root_id;
-                self.tree = Some(result);
-                self.active_scan = None;
-                self.search_query.clear();
-                self.global_search_results.clear();
-                self.global_search_total = 0;
-                if !self.global_search_query.trim().is_empty() || self.global_min_size_mb > 0 {
-                    self.run_global_search();
-                }
-            } else {
-                // Keep UI smoothly updating progress counters while scanning
-                ctx.request_repaint_after(Duration::from_millis(80));
-            }
-        }
-    }
-
-    fn toggle_sort(&mut self, col: SortColumn) {
-        if self.sort_col == col {
-            self.sort_desc = !self.sort_desc;
-        } else {
-            self.sort_col = col;
-            self.sort_desc = matches!(col, SortColumn::Size | SortColumn::Files);
-        }
-    }
-
     fn render_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar")
             .exact_height(46.0)
@@ -166,12 +269,13 @@ impl DiskScannerApp {
 
                     if ui.button("📂 扫描任意文件夹...").clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.start_scan(folder);
+                            self.start_scan(folder, true);
                         }
                     }
 
                     if ui.button("🔄 刷新磁盘").clicked() {
                         self.disks = list_disks();
+                        self.refresh_cache_metas();
                     }
 
                     if self.tree.is_some() {
@@ -234,7 +338,8 @@ impl DiskScannerApp {
                 });
                 ui.separator();
 
-                let mut scan_target: Option<PathBuf> = None;
+                let mut scan_action: Option<(PathBuf, bool)> = None;
+                let mut load_cache_target: Option<PathBuf> = None;
                 let scanning_path = self.active_scan.as_ref().map(|s| s.target.clone());
                 let current_root = self.tree.as_ref().map(|t| t.root_path.clone());
 
@@ -242,6 +347,7 @@ impl DiskScannerApp {
                     for disk in &self.disks {
                         let is_scanning = scanning_path.as_ref() == Some(&disk.mount_point);
                         let is_loaded = current_root.as_ref() == Some(&disk.mount_point);
+                        let cache_meta = self.cache_metas.get(&disk.mount_point);
 
                         let border_color = if is_scanning {
                             Color32::from_rgb(240, 175, 60)
@@ -318,16 +424,54 @@ impl DiskScannerApp {
 
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
+                                    if let Some(meta) = cache_meta {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "📦 {}",
+                                                format_relative_age(meta.saved_at_unix)
+                                            ))
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(100, 195, 130)),
+                                        );
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let btn_text = if is_scanning {
-                                            "⏳ 扫描中..."
-                                        } else {
-                                            "⚡ 点击分析"
-                                        };
-                                        let btn = egui::Button::new(RichText::new(btn_text).strong())
-                                            .min_size(Vec2::new(96.0, 26.0));
-                                        if ui.add_enabled(!is_scanning, btn).clicked() {
-                                            scan_target = Some(disk.mount_point.clone());
+                                        if is_scanning {
+                                            ui.add_enabled(
+                                                false,
+                                                egui::Button::new(RichText::new("⏳ 扫描中...").strong())
+                                                    .min_size(Vec2::new(88.0, 26.0)),
+                                            );
+                                        } else if cache_meta.is_some() {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(RichText::new("⚡ 增量").strong())
+                                                        .min_size(Vec2::new(62.0, 26.0)),
+                                                )
+                                                .on_hover_text("对比目录修改时间，跳过未变更目录极速更新")
+                                                .clicked()
+                                            {
+                                                scan_action = Some((disk.mount_point.clone(), true));
+                                            }
+                                            if !is_loaded {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new("📦 秒开")
+                                                            .min_size(Vec2::new(58.0, 26.0)),
+                                                    )
+                                                    .on_hover_text("直接加载上次扫描缓存，无需等待")
+                                                    .clicked()
+                                                {
+                                                    load_cache_target = Some(disk.mount_point.clone());
+                                                }
+                                            }
+                                        } else if ui
+                                            .add(
+                                                egui::Button::new(RichText::new("⚡ 点击分析").strong())
+                                                    .min_size(Vec2::new(96.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            scan_action = Some((disk.mount_point.clone(), false));
                                         }
                                     });
                                 });
@@ -336,8 +480,10 @@ impl DiskScannerApp {
                     }
                 });
 
-                if let Some(target) = scan_target {
-                    self.start_scan(target);
+                if let Some(target) = load_cache_target {
+                    self.load_cached_tree(target);
+                } else if let Some((target, incremental)) = scan_action {
+                    self.start_scan(target, incremental);
                 }
             });
     }
@@ -363,8 +509,13 @@ impl DiskScannerApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
+                    let mode_title = if scan.progress.is_incremental {
+                        "正在智能增量更新（跳过未变更目录）"
+                    } else {
+                        "正在高速全盘扫描"
+                    };
                     ui.label(
-                        RichText::new(format!("正在高速扫描: {}", scan.target.display()))
+                        RichText::new(format!("{}: {}", mode_title, scan.target.display()))
                             .strong()
                             .size(14.0),
                     );
@@ -443,10 +594,13 @@ impl DiskScannerApp {
     fn render_summary_and_tabs(&mut self, ui: &mut Ui) {
         let Some(tree) = &self.tree else { return };
         let root = tree.root();
+        let root_path = tree.root_path.clone();
+        let is_scanning = self.active_scan.is_some();
+        let mut rescan_action: Option<bool> = None;
 
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!("分析路径: {}", tree.root_path.display()))
+                RichText::new(format!("分析路径: {}", root_path.display()))
                     .strong()
                     .size(14.0),
             );
@@ -461,9 +615,28 @@ impl DiskScannerApp {
             ui.separator();
             ui.label(format!("文件夹: {}", format_count(root.dir_count)));
             ui.separator();
-            ui.label(
-                RichText::new(format!("耗时: {}", format_duration(tree.elapsed))).weak(),
-            );
+            if tree.from_cache {
+                ui.label(
+                    RichText::new(format!(
+                        "📦 缓存于 {}",
+                        format_relative_age(tree.scanned_at_unix)
+                    ))
+                    .color(Color32::from_rgb(100, 195, 130)),
+                );
+            } else if tree.reused_dirs > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "⚡ 耗时 {} (复用 {} 目录)",
+                        format_duration(tree.elapsed),
+                        format_count(tree.reused_dirs)
+                    ))
+                    .color(Color32::from_rgb(100, 195, 130)),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("耗时: {}", format_duration(tree.elapsed))).weak(),
+                );
+            }
             if tree.error_count > 0 {
                 ui.separator();
                 ui.label(
@@ -484,7 +657,28 @@ impl DiskScannerApp {
             ui.selectable_value(&mut self.active_tab, ActiveTab::Search, "🔎 全局搜索");
             ui.selectable_value(&mut self.active_tab, ActiveTab::Treemap, "🧱 空间矩形图 (Treemap)");
             ui.selectable_value(&mut self.active_tab, ActiveTab::Insights, "🔥 大文件排行 & 类型统计");
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(!is_scanning, egui::Button::new("🔄 全盘重扫"))
+                    .on_hover_text("忽略缓存，重新扫描所有文件与文件夹")
+                    .clicked()
+                {
+                    rescan_action = Some(false);
+                }
+                if ui
+                    .add_enabled(!is_scanning, egui::Button::new("⚡ 智能增量更新"))
+                    .on_hover_text("对比每个目录修改日期，未变化的目录直接复用缓存")
+                    .clicked()
+                {
+                    rescan_action = Some(true);
+                }
+            });
         });
+
+        if let Some(incremental) = rescan_action {
+            self.start_scan(root_path, incremental);
+        }
     }
 
     fn render_breadcrumbs(&mut self, ui: &mut Ui) {
