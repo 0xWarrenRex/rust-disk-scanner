@@ -1,0 +1,10 @@
+/target
+/dist
+/.cargo/config.toml
+**/*.rs.bk
+*.pdb
+*.exe
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db
