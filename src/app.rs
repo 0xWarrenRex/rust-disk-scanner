@@ -1,6 +1,6 @@
 use crate::cache::{
-    format_relative_age, load_last_opened, load_meta, load_tree, save_last_opened, save_tree,
-    CacheMeta,
+    cleanup_expired_caches, format_relative_age, load_last_opened, load_meta, load_tree,
+    save_last_opened, save_tree, CacheMeta,
 };
 use crate::disks::{list_disks, DiskInfo};
 use crate::format::{color_for_item, format_bytes, format_count, format_duration};
@@ -70,6 +70,8 @@ pub struct DiskScannerApp {
 impl DiskScannerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // Purge any cached scan snapshots older than 3 days on startup
+        cleanup_expired_caches();
         let disks = list_disks();
         let mut app = Self {
             disks,

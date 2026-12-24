@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_VERSION: u32 = 1;
+/// Cached scan snapshots remain valid for 3 days; expired entries are automatically purged.
+pub const CACHE_TTL_SECS: u64 = 3 * 24 * 60 * 60;
+
+#[inline]
+pub fn is_expired(saved_at_unix: u64) -> bool {
+    now_unix_secs().saturating_sub(saved_at_unix) > CACHE_TTL_SECS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheMeta {
@@ -160,24 +167,77 @@ pub fn save_tree(tree: &ScanTree) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Remove cached data and metadata files for a specific path.
+pub fn remove_cache(path: &Path) {
+    if let Some(p) = data_file_for(path) {
+        let _ = fs::remove_file(p);
+    }
+    if let Some(p) = meta_file_for(path) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Purge all expired (> 3 days) or corrupted cache files in the cache directory.
+pub fn cleanup_expired_caches() {
+    let Some(dir) = cache_dir() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("meta") {
+            continue;
+        }
+        let expired_or_bad = match File::open(&path)
+            .ok()
+            .and_then(|f| bincode::deserialize_from::<_, CacheMeta>(BufReader::new(f)).ok())
+        {
+            Some(meta) => meta.version != CACHE_VERSION || is_expired(meta.saved_at_unix),
+            None => true,
+        };
+
+        if expired_or_bad {
+            let _ = fs::remove_file(&path);
+            let data_path = path.with_extension("bin.gz");
+            let _ = fs::remove_file(&data_path);
+        }
+    }
+
+    // Clear last_path pointer if its target cache no longer exists or expired
+    if let Some(last_path) = load_last_opened() {
+        if load_meta(&last_path).is_none() {
+            if let Some(f) = last_opened_file() {
+                let _ = fs::remove_file(f);
+            }
+        }
+    }
+}
+
 /// Read tiny cache metadata for a disk/folder (sub-millisecond).
+/// Automatically removes and ignores snapshots older than 3 days.
 pub fn load_meta(path: &Path) -> Option<CacheMeta> {
     let meta_path = meta_file_for(path)?;
-    let file = File::open(meta_path).ok()?;
+    let file = File::open(&meta_path).ok()?;
     let meta: CacheMeta = bincode::deserialize_from(BufReader::new(file)).ok()?;
-    if meta.version != CACHE_VERSION {
+    if meta.version != CACHE_VERSION || is_expired(meta.saved_at_unix) {
+        remove_cache(path);
         return None;
     }
     Some(meta)
 }
 
 /// Load a full cached ScanTree from disk.
+/// Automatically removes and ignores snapshots older than 3 days.
 pub fn load_tree(path: &Path) -> Option<ScanTree> {
     let data_path = data_file_for(path)?;
     let file = File::open(data_path).ok()?;
     let decoder = GzDecoder::new(BufReader::new(file));
     let mut payload: CachedPayload = bincode::deserialize_from(decoder).ok()?;
-    if payload.version != CACHE_VERSION {
+    if payload.version != CACHE_VERSION || is_expired(payload.tree.scanned_at_unix) {
+        remove_cache(path);
         return None;
     }
     payload.tree.from_cache = true;
